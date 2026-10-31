@@ -1,0 +1,54 @@
+{
+  "name": "dsh-account-freechat",
+  "version": "1.10.2",
+  "private": true,
+  "type": "module",
+  "description": "DeepSeek Harness 插件：在输入框下方显示账户余额、今日消耗与本对话消耗，提供充值和「免费对话」网页版并排面板。",
+  "icon": "./icon.svg",
+  "license": "MIT",
+  "author": "zzy-super",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/zzy-super/dsh-account-freechat.git"
+  },
+  "homepage": "https://github.com/zzy-super/dsh-account-freechat#readme",
+  "bugs": {
+    "url": "https://github.com/zzy-super/dsh-account-freechat/issues"
+  },
+  "keywords": [
+    "dsh",
+    "deepseek-harness",
+    "plugin",
+    "balance",
+    "freechat"
+  ],
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg"
+  },
+  "files": [
+    "index.js",
+    "client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md",
+    "LICENSE"
+  ],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-locale",
+        "@deepseek-ai/dsh-client-ui-conversation",
+        "@deepseek-ai/dsh-client-ui-workspace"
+      ]
+    }
+  }
+}

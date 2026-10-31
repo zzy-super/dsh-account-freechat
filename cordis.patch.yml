@@ -1,0 +1,25 @@
+# 账户余额 + 免费对话 bundle patch。
+# 只 insert 一行插件。单价单位：元 / 百万 token。
+#
+# deepseek-flash（DeepSeek-V4.1-Flash-1017）官方价：
+#   高峰（北京时间周一至周五 9:00-12:00、14:00-18:00）：
+#     输入未命中 2、输入命中 0.04、输出 8
+#   空闲（其余时段，含周末）：半价
+#     输入未命中 1、输入命中 0.02、输出 4
+# 如果账号走的是别的价目表，直接改下面两组数字即可。
+- insert:
+    - id: account-freechat
+      name: 'dsh-account-freechat'
+      config:
+        pricing:
+          currency: CNY
+          peak:
+            inputPerMillion: 2
+            cacheReadPerMillion: 0.04
+            cacheWritePerMillion: 2
+            outputPerMillion: 8
+          idle:
+            inputPerMillion: 1
+            cacheReadPerMillion: 0.02
+            cacheWritePerMillion: 1
+            outputPerMillion: 4
