@@ -1,9 +1,9 @@
 {
   "name": "dsh-account-freechat",
-  "version": "1.10.2",
+  "version": "2.0.0",
   "private": true,
   "type": "module",
-  "description": "DeepSeek Harness 插件：在输入框下方显示账户余额、今日消耗与本对话消耗，提供充值和「免费对话」网页版并排面板。",
+  "description": "DeepSeek Harness 插件：在输入框下方显示账户余额、今日消耗与本对话消耗，提供充值入口，并在任务完成时于右下角弹出提示小窗并播放提示音。",
   "icon": "./icon.svg",
   "license": "MIT",
   "author": "zzy-super",
@@ -20,7 +20,7 @@
     "deepseek-harness",
     "plugin",
     "balance",
-    "freechat"
+    "notification"
   ],
   "exports": {
     ".": "./index.js",

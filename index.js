@@ -4,34 +4,28 @@
  * 1. 账户侧：通过 Harness 的 deepseekAccount 服务读取余额 / 赠金 / 充值链接。
  * 2. 用量侧：把会话日志里 assistant/message 的 token usage 按可配置单价折算成金额，
  *    分别给出「今日」和「当前对话」两个估算值。
- * 3. 免费对话侧：确保 freechat 工作区存在，返回 workspaceId 供客户端打开会话。
+ * 3. 完成提示侧：监听会话日志里的 turn/end，把「任务完成 / 失败 / 需要处理」
+ *    排进一个小队列，客户端轮询 /notify 后在右下角弹提示并播放提示音。
  *
  * 客户端通过本插件注册的 /dsh-account-freechat/* 路由取数据，不直接触碰 Host 服务。
  * 所有金额都是估算值：DSH 的账户服务只暴露余额，不暴露逐日账单。
  */
-import { mkdir } from 'node:fs/promises'
-import { homedir } from 'node:os'
-import { join } from 'node:path'
-
 export const name = 'dsh-account-freechat'
 export const inject = ['webServer']
 
 const ROUTE = '/dsh-account-freechat'
-const CHAT_URL = 'https://chat.deepseek.com/'
 const TOP_UP_FALLBACK = 'https://platform.deepseek.com/top_up'
 const USAGE_FALLBACK = 'https://platform.deepseek.com/usage'
 const BALANCE_CACHE_MS = 60_000
 const BASELINE_CACHE_MS = 60_000
+// 完成提示：一条 turn/end 就是一封信，客户端按 cursor 增量取走；
+// 队列只留最近 5 分钟、最多 60 条，避免长时间开着 DSH 时无限增长。
+const NOTIFY_RETENTION_MS = 5 * 60_000
+const NOTIFY_MAX = 60
 
 /* ------------------------------------------------------------------ */
 /* 小工具                                                              */
 /* ------------------------------------------------------------------ */
-
-function dshHome() {
-  const fromEnv = process.env.DSH_HOME
-  if (typeof fromEnv === 'string' && fromEnv.trim() !== '') return fromEnv
-  return join(homedir(), '.dsh')
-}
 
 function dayKey(date = new Date()) {
   return [date.getFullYear(), String(date.getMonth() + 1).padStart(2, '0'), String(date.getDate()).padStart(2, '0')].join('-')
@@ -105,6 +99,43 @@ function readRates(raw, fallback) {
   return rates
 }
 
+const TURN_END_KINDS = new Set(['completed', 'aborted', 'blocked', 'error', 'max-tokens', 'interrupted'])
+const DEFAULT_NOTIFY_REASONS = ['completed', 'error', 'blocked']
+
+function clampNumber(value, min, max, fallback) {
+  const n = Number(value)
+  if (!Number.isFinite(n)) return fallback
+  return Math.min(max, Math.max(min, n))
+}
+
+/**
+ * 完成提示的默认值。全部可以在 cordis.patch.yml 的 config.notifications 里覆盖：
+ *
+ *   notifications:
+ *     enabled: true          # 关掉就完全不弹、不响
+ *     toast: true            # 只留声音、不要小窗
+ *     sound: true            # 只留小窗、不要声音
+ *     volume: 0.7            # 0–1
+ *     durationMs: 8000       # 小窗停留时间
+ *     reasons: [completed, error, blocked]   # 哪些 turn/end 原因要提示
+ *     includeSubagent: false # 子代理会话结束时是否也提示
+ */
+function normalizeNotifications(raw) {
+  const source = raw && typeof raw === 'object' ? raw : {}
+  const reasons = Array.isArray(source.reasons)
+    ? source.reasons.map((kind) => String(kind)).filter((kind) => TURN_END_KINDS.has(kind))
+    : []
+  return {
+    enabled: source.enabled !== false,
+    toast: source.toast !== false,
+    sound: source.sound !== false,
+    volume: round(clampNumber(source.volume, 0, 1, 0.7), 2),
+    durationMs: Math.round(clampNumber(source.durationMs, 2000, 60_000, 8000)),
+    reasons: reasons.length > 0 ? reasons : [...DEFAULT_NOTIFY_REASONS],
+    includeSubagent: source.includeSubagent === true,
+  }
+}
+
 function normalizeOptions(config) {
   const raw = config && typeof config === 'object' ? config : {}
   const rawPricing = raw.pricing && typeof raw.pricing === 'object' ? raw.pricing : {}
@@ -127,11 +158,7 @@ function normalizeOptions(config) {
   }
   return {
     pricing,
-    chatUrl: typeof raw.chatUrl === 'string' && /^https?:\/\//i.test(raw.chatUrl) ? raw.chatUrl : CHAT_URL,
-    freechatDir:
-      typeof raw.freechatDir === 'string' && raw.freechatDir.trim() !== ''
-        ? raw.freechatDir.trim()
-        : join(dshHome(), 'freechat'),
+    notifications: normalizeNotifications(raw.notifications),
   }
 }
 
@@ -611,55 +638,97 @@ function createAccountReader(ctx) {
 }
 
 /* ------------------------------------------------------------------ */
-/* freechat 工作区                                                     */
+/* 任务完成提示                                                        */
 /* ------------------------------------------------------------------ */
 
-/*
- * 网页版只需要一个稳定的目录作为 webview 分区键（cwd:<path>），
- * 不再把它注册成 DSH 工作区——侧栏里不会再有 freechat 这一项。
- */
-async function ensureFreechat(_ctx, options) {
-  const path = options.freechatDir
-  await mkdir(path, { recursive: true })
-  return { workspaceId: null, path, title: 'freechat', created: false }
-}
-
-function normalizePath(value) {
-  const text = String(value || '')
-    .replace(/[\\/]+/g, '/')
-    .replace(/\/+$/g, '')
-  return process.platform === 'win32' ? text.toLowerCase() : text
-}
-
 /**
- * 判断当前会话是不是挂在 freechat 工作区下。用于客户端在用户点击
- * 侧栏 freechat 工作区时自动弹出右侧网页版。
+ * 从会话日志里读出「一次任务结束了」，而不是去猜 UI 状态。
+ *
+ * `turn/start` 记下开始时间，`step/start` 数步数，`turn/end` 带上
+ * `reason.kind`（completed / error / blocked / aborted / max-tokens …）。
+ * 只有配置里列出的原因才进队列：默认是完成、失败、被阻塞——用户正在等结果，
+ * 失败同样要第一时间知道；自己点「停止」的 aborted 不提示。
+ *
+ * 标题用 `sessionTitle.get(session)` 同步折叠（日志已经在内存里，没有 IO）。
+ * 子代理会话默认跳过，否则一次任务会连弹好几个小窗。
  */
-function workspaceInfo(ctx, options, sessionId) {
-  const empty = { freechat: null, workspace: null, inFreechat: false }
-  const registry = ctx.get('workspaceRegistry')
-  if (!registry || typeof registry.list !== 'function') return empty
-  let list
-  try {
-    list = registry.list()
-  } catch {
-    return empty
+function createNotifier(ctx, options) {
+  const settings = options.notifications
+  const queue = []
+  /** @type {Map<string, {turn: number, startedAt: number, steps: number}>} */
+  const turns = new Map()
+  let cursor = 0
+
+  function titleOf(session) {
+    const service = ctx.get('sessionTitle')
+    if (!service || typeof service.get !== 'function') return ''
+    try {
+      const snapshot = service.get(session)
+      const title = snapshot && typeof snapshot.title === 'string' ? snapshot.title : ''
+      return title
+    } catch {
+      return ''
+    }
   }
-  if (!Array.isArray(list)) list = []
-  const target = normalizePath(options.freechatDir)
-  const freechat =
-    list.find((workspace) => String(workspace?.title || '').toLowerCase() === 'freechat') ||
-    list.find((workspace) => normalizePath(workspace?.path) === target) ||
-    null
-  const current = sessionId
-    ? list.find((workspace) => Array.isArray(workspace?.sessionIds) && workspace.sessionIds.includes(sessionId)) || null
-    : null
-  const view = (workspace) =>
-    workspace ? { workspaceId: workspace.id, title: workspace.title, path: workspace.path } : null
+
+  function trim(now) {
+    // 保留窗口按「这条提示是什么时候排进来的」算，不按事件里的时间戳：
+    // turn/end 的 time 可能因为时钟回拨、或补写的历史事件而远离当前时间。
+    while (queue.length > 0 && (queue.length > NOTIFY_MAX || now - queue[0].pushedAt > NOTIFY_RETENTION_MS)) queue.shift()
+  }
+
+  function observe(session, event) {
+    if (!settings.enabled || !event || typeof event !== 'object') return
+    const id = session && session.id
+    if (!id) return
+    const time = Number(event.time)
+    const at = Number.isFinite(time) ? time : Date.now()
+    if (event.type === 'turn/start') {
+      turns.set(id, { turn: num(event.data?.turn), startedAt: at, steps: 0 })
+      return
+    }
+    if (event.type === 'step/start') {
+      const state = turns.get(id)
+      if (state) state.steps += 1
+      return
+    }
+    if (event.type !== 'turn/end') return
+    const state = turns.get(id)
+    turns.delete(id)
+    const kind = String(event.data?.reason?.kind || 'completed')
+    if (!settings.reasons.includes(kind)) return
+    const header = session.header || {}
+    if (!settings.includeSubagent && (header.origin === 'subagent' || num(header.delegationDepth) > 0)) return
+    cursor += 1
+    queue.push({
+      id: cursor,
+      at,
+      pushedAt: Date.now(),
+      kind,
+      sessionId: String(id),
+      title: titleOf(session),
+      turn: num(event.data?.turn),
+      steps: state ? state.steps : 0,
+      // 这次 turn 跑了多久（不是小窗停留时间——那个是 settings.durationMs）。
+      elapsedMs: state && state.startedAt ? Math.max(0, at - state.startedAt) : null,
+    })
+    trim(Date.now())
+  }
+
+  function pending(since) {
+    trim(Date.now())
+    const list = []
+    for (const entry of queue) {
+      if (entry.id > since) list.push(entry)
+    }
+    return list
+  }
+
   return {
-    freechat: view(freechat),
-    workspace: view(current),
-    inFreechat: Boolean(freechat && current && freechat.id === current.id),
+    observe,
+    pending,
+    cursor: () => cursor,
+    settings: () => ({ ...settings }),
   }
 }
 
@@ -667,7 +736,7 @@ function workspaceInfo(ctx, options, sessionId) {
 /* HTTP 路由                                                           */
 /* ------------------------------------------------------------------ */
 
-function createHandler(ctx, options, ledger, account) {
+function createHandler(ctx, options, ledger, account, notifier) {
   async function buildState(sessionId) {
     const [accountView, today] = await Promise.all([account.read().catch((error) => ({ available: false, error: String(error?.message || error), links: { topUpUrl: TOP_UP_FALLBACK, usageUrl: USAGE_FALLBACK } })), ledger.today().catch((error) => ({ spend: 0, tokens: emptyTokens(), currency: options.pricing.currency, estimated: true, error: String(error?.message || error) }))])
     let session = null
@@ -675,17 +744,6 @@ function createHandler(ctx, options, ledger, account) {
     if (!session) {
       const latest = ledger.latestSession()
       if (latest) session = await ledger.sessionCost(latest.id).catch(() => null)
-    }
-    let workspace = null
-    let freechat = null
-    let inFreechat = false
-    try {
-      const info = workspaceInfo(ctx, options, sessionId)
-      workspace = info.workspace
-      freechat = info.freechat
-      inFreechat = info.inFreechat
-    } catch {
-      /* workspace lookup must never block the balance */
     }
     return {
       ok: true,
@@ -695,11 +753,7 @@ function createHandler(ctx, options, ledger, account) {
       links: accountView.links || { topUpUrl: TOP_UP_FALLBACK, usageUrl: USAGE_FALLBACK },
       today,
       session,
-      workspace,
-      freechat,
-      inFreechat,
       pricing: options.pricing,
-      chatUrl: options.chatUrl,
     }
   }
 
@@ -720,28 +774,18 @@ function createHandler(ctx, options, ledger, account) {
         const sessionId = url.searchParams.get('sessionId') || ''
         return send(res, 200, await buildState(sessionId))
       }
-      if (path === '/freechat-info') {
+      if (path === '/notify') {
         if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 405, { ok: false, error: 'method not allowed' })
-        await mkdir(options.freechatDir, { recursive: true })
+        // since=latest（或缺失）表示「从现在开始」，用于刚打开页面时不重播历史提示。
+        const raw = url.searchParams.get('since')
+        const since = raw === null || raw === 'latest' || raw === '' ? null : Number(raw)
         return send(res, 200, {
           ok: true,
-          freechat: { workspaceId: null, title: 'freechat', path: options.freechatDir },
+          now: Date.now(),
+          cursor: notifier.cursor(),
+          notifications: since !== null && Number.isFinite(since) ? notifier.pending(since) : [],
+          settings: notifier.settings(),
         })
-      }
-      if (path === '/freechat') {
-        if (req.method !== 'POST') return send(res, 405, { ok: false, error: 'method not allowed' })
-        const origin = req.headers.origin
-        if (origin !== undefined) {
-          let sameOrigin = false
-          try {
-            sameOrigin = new URL(origin).host === req.headers.host
-          } catch {
-            sameOrigin = false
-          }
-          if (!sameOrigin) return send(res, 403, { ok: false, error: 'cross-origin request refused' })
-        }
-        const workspace = await ensureFreechat(ctx, options)
-        return send(res, 200, { ok: true, ...workspace, chatUrl: options.chatUrl })
       }
       return send(res, 404, { ok: false, error: 'not found' })
     } catch (error) {
@@ -754,11 +798,17 @@ export function apply(ctx, config) {
   const options = normalizeOptions(config)
   const ledger = createUsageLedger(ctx, options)
   const account = createAccountReader(ctx)
+  const notifier = createNotifier(ctx, options)
   ctx.on('session/event', (session, event) => {
     try {
       ledger.observe(session, event)
     } catch {
       /* usage observation must never break a session append */
+    }
+    try {
+      notifier.observe(session, event)
+    } catch {
+      /* a broken notification must never break a session append */
     }
   })
   ctx.effect(
@@ -766,7 +816,7 @@ export function apply(ctx, config) {
       ctx.webServer.register({
         kind: 'prefix',
         path: ROUTE,
-        handler: createHandler(ctx, options, ledger, account),
+        handler: createHandler(ctx, options, ledger, account, notifier),
       }),
     'account-freechat: routes',
   )

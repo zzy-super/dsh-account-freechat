@@ -1,4 +1,4 @@
-# 账户余额 + 免费对话 bundle patch。
+# 账户余额 + 完成提示 bundle patch。
 # 只 insert 一行插件。单价单位：元 / 百万 token。
 #
 # deepseek-flash（DeepSeek-V4.1-Flash-1017）官方价：
@@ -7,6 +7,20 @@
 #   空闲（其余时段，含周末）：半价
 #     输入未命中 1、输入命中 0.02、输出 4
 # 如果账号走的是别的价目表，直接改下面两组数字即可。
+#
+# 任务完成提示（右下角小窗 + 提示音）默认开启，下面这些默认值不需要写出来；
+# 想关掉或调小声，在你自己的 profile patch 里按 id 覆盖即可：
+#
+# - id: account-freechat
+#   config:
+#     notifications:
+#       enabled: true            # false = 完全不弹也不响
+#       toast: true              # 只要声音时设 false
+#       sound: true              # 只要小窗时设 false
+#       volume: 0.7              # 0–1
+#       durationMs: 8000         # 小窗停留时间（2s–60s）
+#       reasons: [completed, error, blocked]   # 哪种 turn 结束要提示
+#       includeSubagent: false   # 子代理会话结束时是否也提示
 - insert:
     - id: account-freechat
       name: 'dsh-account-freechat'

@@ -1,18 +1,30 @@
 # dsh-account-freechat
 
-一个 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 插件：在输入框下方显示账户余额、今日消耗、本对话消耗，并在右侧提供「免费对话」网页版并排面板。
+一个 [DeepSeek Harness](https://github.com/deepseek-ai/deepseek-harness) 插件：在输入框下方显示账户余额、今日消耗、本对话消耗，并在**任务完成时于右下角弹出提示小窗、播放提示音**。
+
+> 2.0.0 起移除了「免费对话」网页版面板与按钮，只保留余额 / 消耗信息条和完成提示。包名保持不变，已安装的 profile 不受影响。
 
 在 DSH 当前对话的输入框下方增加一行信息条：
 
 ```
-余额 ¥12.34   |   今日 ¥0.56   |   本对话 ¥0.12          [充值] [免费对话]
+余额 ¥12.34   |   今日 ¥0.56   |   本对话 ¥0.12          [充值] 🔔
 ```
 
 - **余额**：来自 Harness 自己的 `deepseekAccount` 服务（充值余额 + 赠送余额），鼠标悬停可看分项。
 - **今日**：今天 00:00 起，本机 DSH 所有会话按 DeepSeek 官方峰谷 token 价折算的消耗估算。
 - **本对话**：当前这个会话从第一条消息到现在、按同一套单价折算的累计消耗估算。
 - **充值**：打开 DeepSeek 开放平台充值页（`AccountView.links.topUpUrl`）。
-- **免费对话**：准备 `$DSH_HOME/freechat` 目录（**不注册成侧栏工作区**）→ 在**当前对话**右侧打开网页版面板（不切换当前对话）。
+- **🔔 / 🔕**：任务完成提示音开关。
+
+任务跑完（一次 turn 结束）时，屏幕右下角浮出一张小卡片：
+
+```
+✓ 任务完成
+  修一下 OCR 导出脚本的编码问题
+  用时 2分13秒 · 12 步                        [查看] [✕]
+```
+
+同时播放一段两声的上行提示音。离开窗口去做别的事时，回来第一眼就能知道任务已经结束。
 
 ## 安装
 
@@ -24,7 +36,7 @@ dsh plugin --profile desktop add git+https://github.com/zzy-super/dsh-account-fr
 
 也可以在 DSH 的「设置 → 插件」里从 Git 地址或本地目录安装。安装后刷新页面或重启 DSH。
 
-本插件没有 npm 依赖，只使用 Harness 的 `deepseekAccount` 服务和 Electron `<webview>`。
+本插件没有 npm 依赖，只使用 Harness 的 `deepseekAccount` 服务。
 
 ## 金额是怎么来的
 
@@ -68,66 +80,84 @@ DSH 的账户服务只暴露**当前余额**，不暴露逐日账单。插件从
 改完后保存文件即可通过 HMR 生效；如果 HMR 没跟上，重启 DSH。
 金额用于看趋势，**不等于平台账单**。
 
-## 免费对话（freechat）
+## 任务完成提示
 
-`https://chat.deepseek.com/` 的响应头带 `content-security-policy: frame-ancestors 'none'`，
-普通 iframe 无法嵌入。本插件分两条路径：
+判据是会话日志里的 `turn/end` 事件，不是去猜界面状态：
 
-1. **Desktop**：在 `shell.overlay`（frame-wide 浮层）里用 Electron `<webview>` 显示网页版。
-   浮层不属于任何会话，所以**切换对话时网页不会消失**；宽窗口下会收窄 `#root`、在右侧
-   预留一列（并排），窄窗口下退回覆盖式浮层。关闭只是 `display:none`，webview 仍然挂载，
-   下次打开立即恢复。
-2. **Web**：检测不到 `dshDesktop` 时退回系统浏览器新窗口（`window.open`）。
+- `turn/start` 记下开始时间，`step/start` 数步数，`turn/end` 的 `reason.kind` 决定语气：
+  `completed` → 任务完成（✓）、`error` → 任务失败（!）、`blocked` → 需要你处理（?）、
+  `aborted` → 已中断（·）、`max-tokens` → 达到输出上限（?）、`interrupted` → 会话被中断（?）。
+  语气同时决定图标、颜色和音阶（完成上行、失败和需要处理下行、中性只有一个短音）。
+- 默认只提示 **完成 / 失败 / 被阻塞** 三种。自己点「停止」的 `aborted` 不提示，
+  免得按一次停止就弹一张卡片；想要就把它加进 `reasons`。
+- 子代理会话（`header.origin === 'subagent'`）默认跳过，否则一次任务会连弹好几张。
+- 标题取自 `sessionTitle` 投影，和侧栏里显示的是同一个字符串。
+- 「用时」= `turn/end` 时间 − `turn/start` 时间；「步数」= 该 turn 的 `step/start` 个数。
+  插件是在 turn 中途才加载的话没有开始时间，就只显示标题。
 
-浮层默认宽约 28vw（340–440px）。右上角有 `»` 收起、`↻` 刷新、`↗` 在系统浏览器打开、
-`✕` 关闭。**展开时 DSH 主界面会动态收窄，给浮层预留一列；收起时对话自动补回空间**，
-所以展开也不是盖在对话上，而是并排。点击浮层外的任何地方（对话、侧栏、输入框）会自动收成
-右侧 36px 的「免费对话」竖条；点竖条重新展开。窗口宽度低于 1400px 时退回浮层模式，避免把
-侧栏挤坏。关闭只是隐藏，webview 仍然活着。
+提示音是**实时合成**的两音音阶（完成：E5 → B5 上行；失败 / 需要处理：G4 → Eb4 下行），
+不下载音频文件、不引入依赖、不联网。Electron 默认允许无手势播放；浏览器里
+会在你第一次点击/按键时解锁音频上下文，解锁失败就只弹窗不发声。
 
-### 避免「使用环境异常」
+卡片显示在 `shell.overlay` 上，最多同时堆 3 张，默认 8 秒后自动消失：
 
-Electron 的默认 User-Agent 会带 `Electron/` 与 `DeepSeek Harness/` 标记，网页版会因此显示
-「使用环境异常」。`<webview>` 只在 attach 前读取一次 `useragent` 属性，所以本插件在
-`document.createElement('webview')` 返回时、任何插件把它挂到 DOM 之前，写入一个普通 Chrome UA。
-效果是网页版正常显示登录页（手机号 / 验证码 / 微信扫码均可），不再出现安全提示。
+- **只有看得见、而且窗口有焦点的时候才计时。** 最小化、被遮挡、切到别的应用时到达的卡片
+  不会在背后悄悄过期，切回来才开始计时——「离开一会儿回来知道结果」才是这个功能的意义。
+  离开超过 2 分钟的卡片会在元信息前面带上完成时刻（如 `14:32`），不会被误当成刚刚完成。
+- 鼠标移到按钮上、或键盘焦点落在卡片里时，倒计时暂停（进度条跟着停；恢复时重新计时）。
+- 「查看」直接跳到那个对话（`uiWorkspace.openSession`）；服务缺失或抛错时会在卡片上说明，
+  不会点了没反应。
+- 卡片本身不接收点击（`pointer-events:none`，只有按钮可点），不会挡住下面的消息。
+- 位置停在输入框卡片上方（`bottom: 168px`），不压发送按钮和 `[充值]`。
+- 信息条上的 🔔 / 🔕 是提示音开关，状态存在浏览器 localStorage，不用改配置也不用重启。
 
-这层 UA 替换对**所有** webview 生效，因为插件无法在创建时预知 webview 最终会导航到哪个地址。
-它只去掉 Electron / DSH 的品牌标记，保留真实的 Chrome 版本，对普通网页浏览没有副作用；
-插件停用时会恢复 `document.createElement`。
+### 配置
 
-### 打开方式
+默认值就够用；要改就在 `$DSH_HOME/profiles/<profile>/cordis.patch.yml` 里按 id 覆盖：
 
-- 「免费对话」：准备 `$DSH_HOME/freechat` 目录后，直接在**当前对话**右侧打开网页版并排面板；
-  不会切换对话，也不会在侧栏注册 `freechat` 工作区。
-- 网页版面板的 webview 分区键固定为 `cwd:$DSH_HOME/freechat`，登录状态沿用这个分区；
-  侧栏里不会出现 `freechat` 工作区。
+```yaml
+- id: account-freechat
+  config:
+    notifications:
+      enabled: true           # false = 完全不弹也不响
+      toast: true             # 只要声音时设 false
+      sound: true             # 只要小窗时设 false
+      volume: 0.7             # 0–1（默认 0.7 已经比系统提示音略响）
+      durationMs: 8000        # 小窗停留时间（2s–60s）
+      reasons: [completed, error, blocked]   # 哪种 turn 结束要提示
+      includeSubagent: false  # 子代理会话结束时是否也提示
+```
 
-### 登录状态
-
-第一次打开网页版时，需要在页面内登录一次（手机号、验证码或微信扫码）。
-DSH Desktop 的 Browser 分区是**内存态**的（`dsh-sidebar-browser-<uuid>`，不是 `persist:`），
-所以重启 DSH 后通常需要重新登录一次；这是 DSH Browser 分区机制的限制，不是本插件引入的。
-同一次 DSH 运行期间切换会话、关闭/重新打开浮层都不会丢登录。
+改完保存即可通过 HMR 生效；没跟上就重启 DSH。`notifications` 是 Host 侧配置，
+客户端会在下一次轮询里拿到新的 `settings`。
 
 ## 数据与状态
 
 - `GET /dsh-account-freechat/state?sessionId=<id>`：余额、今日、当前会话。
-- `GET /dsh-account-freechat/freechat-info`：返回 `$DSH_HOME/freechat` 路径（不依赖工作区）。
-- `POST /dsh-account-freechat/freechat`：只创建 `$DSH_HOME/freechat` 目录，不注册工作区。
+- `GET /dsh-account-freechat/notify?since=<cursor>`：自 `since` 之后的完成提示。
+  队列最多留 60 条、保留 5 分钟，客户端一次最多显示 3 张卡。
+  `since=latest` 表示「从现在开始」，用于刚打开页面时不重播历史提示；响应里带 `cursor`
+  和当前 `settings`，客户端下一次就用新的 `cursor` 取增量。
 - 账户余额缓存 60 秒；今日账本在首次读取时扫描今天创建的会话，之后用 `session/event`
   增量累加。跨天自动归零。
+- 完成提示只在内存里排队，不落盘、不发系统通知。
 - 不写任何会话事件，也不改工作区状态。
 
 ## 位置
 
 - 信息条：`conversation.composer.dock`（输入框卡片下方）。
-- 网页版：`shell.overlay` 的 frame-wide 浮层（Desktop）或系统浏览器（Web）。
+- 完成提示：`shell.overlay` 上独立的 `account-freechat-toast`，只占右下角一小块。
 
 ## 卸载
 
-在 DSH 设置 → 插件里停用/移除 `dsh-account-freechat`。`$DSH_HOME/freechat`
-目录会保留，可手动删除。
+在 DSH 设置 → 插件里停用/移除 `dsh-account-freechat`。
+
+## 从 1.x 升级
+
+1.x 里的「免费对话」网页版面板（`$DSH_HOME/freechat` 目录、`/freechat` 与
+`/freechat-info` 路由、`chatUrl` / `freechatDir` 配置项）已在 2.0.0 移除。
+如果你在 profile patch 里写过 `chatUrl` 或 `freechatDir`，它们现在会被忽略，可以删掉。
+`$DSH_HOME/freechat` 目录不会被自动删除，可手动清理。
 
 ## License
 
