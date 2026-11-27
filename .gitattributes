@@ -1,0 +1,2 @@
+# 仓库内一律使用 LF，检出时不因平台或 core.autocrlf 而改写换行
+* text=auto eol=lf
