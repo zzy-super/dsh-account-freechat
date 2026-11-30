@@ -69,7 +69,7 @@ function send(res, status, payload) {
 
 function clientMeta() {
   return {
-    version: '1.0.0',
+    version: '2.0.0',
     locale: process.env.DSH_LOCALE || 'zh-CN',
     timezoneOffsetSeconds: -new Date().getTimezoneOffset() * 60,
   }
@@ -99,7 +99,7 @@ function readRates(raw, fallback) {
   return rates
 }
 
-const TURN_END_KINDS = new Set(['completed', 'aborted', 'blocked', 'error', 'max-tokens', 'interrupted'])
+const TURN_END_KINDS = new Set(['completed', 'aborted', 'blocked', 'error', 'max-tokens', 'interrupted', 'forked'])
 const DEFAULT_NOTIFY_REASONS = ['completed', 'error', 'blocked']
 
 function clampNumber(value, min, max, fallback) {
@@ -407,10 +407,18 @@ function createUsageLedger(ctx, options) {
 
   async function today() {
     roll()
+    // The losing side of the race must be cleared: it used to keep one live
+    // 4 s handle per poll (per open tab, every 10 s) and delay shutdown.
+    let deadline = 0
     try {
-      await Promise.race([baseline(), new Promise((resolve) => setTimeout(resolve, 4000))])
+      await Promise.race([
+        baseline(),
+        new Promise((resolve) => { deadline = setTimeout(resolve, 4000) }),
+      ])
     } catch {
       /* partial totals are still useful */
+    } finally {
+      clearTimeout(deadline)
     }
     return {
       ...totals(),

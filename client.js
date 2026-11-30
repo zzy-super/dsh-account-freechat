@@ -513,16 +513,22 @@ window.__ModuleLoader__.load({
 
         async function fetchState() {
           const query = sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : ''
+          // The host path can take up to 4 s; without a deadline one stalled
+          // response pins the bar at "..." and the 10 s poll stacks more calls.
           const response = await fetch(`${ROUTE}/state${query}`, {
             cache: 'no-store',
             credentials: 'same-origin',
             headers: { accept: 'application/json' },
+            signal: AbortSignal.timeout(8000),
           })
           if (!response.ok) throw new Error(`HTTP ${response.status}`)
           return await response.json()
         }
 
+        let refreshing = false
         async function refresh() {
+          if (refreshing) return
+          refreshing = true
           try {
             const next = await fetchState()
             if (cancelled) return
@@ -530,6 +536,8 @@ window.__ModuleLoader__.load({
             setLoadError('')
           } catch (error) {
             if (!cancelled) setLoadError(String(error && error.message ? error.message : error))
+          } finally {
+            refreshing = false
           }
         }
 
