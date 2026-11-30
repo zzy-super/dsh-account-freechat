@@ -67,10 +67,15 @@ function send(res, status, payload) {
   res.end(body)
 }
 
+// The page's active locale, reported on /state. This build exposes it to the
+// page as globalThis.__DSH_LOCALE__, and there is no DSH_LOCALE env var, so
+// without this the Platform always received zh-CN.
+let pageLocale = ''
+
 function clientMeta() {
   return {
     version: '2.0.0',
-    locale: process.env.DSH_LOCALE || 'zh-CN',
+    locale: pageLocale || process.env.DSH_LOCALE || 'zh-CN',
     timezoneOffsetSeconds: -new Date().getTimezoneOffset() * 60,
   }
 }
@@ -772,6 +777,24 @@ function createHandler(ctx, options, ledger, account, notifier) {
     } catch {
       return send(res, 400, { ok: false, error: 'bad url' })
     }
+    // Balances, the masked account contact and session titles are user data, and
+    // this route is reachable by any local process. Browsers send Sec-Fetch-Site
+    // on their own requests; anything cross-site is not the DSH page.
+    const site = String(req.headers['sec-fetch-site'] || '')
+    const origin = String(req.headers.origin || '')
+    const sameSite = site === '' || site === 'same-origin' || site === 'none'
+    const originOk = origin === '' || (() => {
+      try {
+        const parsed = new URL(origin)
+        const host = String(req.headers.host || '')
+        return parsed.host === host
+      } catch {
+        return false
+      }
+    })()
+    if (!sameSite || !originOk) {
+      return send(res, 403, { ok: false, error: 'cross-site request rejected' })
+    }
     const path = url.pathname.slice(ROUTE.length) || '/'
     try {
       if (path === '/health') {
@@ -779,6 +802,9 @@ function createHandler(ctx, options, ledger, account, notifier) {
       }
       if (path === '/state') {
         if (req.method !== 'GET' && req.method !== 'HEAD') return send(res, 405, { ok: false, error: 'method not allowed' })
+        const lang = String(url.searchParams.get('locale') || '').toLowerCase()
+        if (lang.startsWith('en')) pageLocale = 'en-US'
+        else if (lang.startsWith('zh')) pageLocale = 'zh-CN'
         const sessionId = url.searchParams.get('sessionId') || ''
         return send(res, 200, await buildState(sessionId))
       }

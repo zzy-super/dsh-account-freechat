@@ -511,8 +511,25 @@ window.__ModuleLoader__.load({
         let cancelled = false
         let timer = 0
 
+        function activeLocale() {
+          try {
+            const snap = ctx.locale && ctx.locale.getSnapshot ? ctx.locale.getSnapshot() : null
+            const active = snap && (snap.active || snap.locale)
+            if (active) return String(active)
+          } catch {
+            /* fall through to the page default */
+          }
+          return (typeof window !== 'undefined' && window.__DSH_LOCALE__) || 'zh'
+        }
+
         async function fetchState() {
-          const query = sessionId ? `?sessionId=${encodeURIComponent(sessionId)}` : ''
+          // The host cannot read the page locale (DSH_LOCALE is not an env var in
+          // this build), so the page reports it: profile/notification text then
+          // follows the UI instead of always being Chinese.
+          const params = new URLSearchParams()
+          if (sessionId) params.set('sessionId', sessionId)
+          params.set('locale', activeLocale())
+          const query = '?' + params.toString()
           // The host path can take up to 4 s; without a deadline one stalled
           // response pins the bar at "..." and the 10 s poll stacks more calls.
           const response = await fetch(`${ROUTE}/state${query}`, {
